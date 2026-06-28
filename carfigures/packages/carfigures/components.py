@@ -3,7 +3,9 @@ from __future__ import annotations
 import logging
 import math
 import random
+import asyncio
 from typing import TYPE_CHECKING, cast
+from discord import PartialEmoji
 
 import discord
 from discord.ui import Button, Modal, TextInput, View
@@ -71,13 +73,24 @@ class CarFigureNamePrompt(Modal):
             if has_caught_before:
                 event += f"This is a **new {appearance.collectible_singular}** that has been added to your {appearance.garage_name}!"
 
+            emoji_id = car.carfigure.emoji
+            emoji = interaction.client.get_emoji(emoji_id)
+            emoji_str = str(emoji) if emoji else ""
+
             await interaction.followup.send(
-                f"{interaction.user.mention} You caught **{self.car.name}!** "
+                f"{interaction.user.mention} You caught {emoji_str} **{self.car.name}!** "
                 + f"`(#{car.pk:0X}, {car.horsepowerBonus:+}%/{car.weightBonus:+}%)`\n\n"
                 + f"{event}"
             )
             self.button.disabled = True
+            self.button.view.helpbutton.disabled = True
+
             await interaction.followup.edit_message(self.car.message.id, view=self.button.view)
+            await asyncio.sleep(120)
+            self.button.view.raritybutton.disabled = True
+
+            if self.car.message:
+                await self.car.message.edit(view=self.button.view)
         else:
             wrong_message = random.choices(
                 population=[message["message"] for message in settings.wrong_name_messages],
@@ -153,7 +166,7 @@ class CatchButton(Button):
             weights=[float(message["rarity"]) for message in settings.catch_button_messages],
             k=1,
         )[0]
-        super().__init__(style=discord.ButtonStyle.primary, label=catch_button_message)
+        super().__init__(style=discord.ButtonStyle.primary, label=catch_button_message, emoji=PartialEmoji(name="ThinkingCloud", id=1371770619141685318))
         self.car = car
 
     async def callback(self, interaction: discord.Interaction):
@@ -161,14 +174,74 @@ class CatchButton(Button):
             await interaction.response.send_message("I was caught already!", ephemeral=True)
         else:
             await interaction.response.send_modal(CarFigureNamePrompt(self.car, self))
+            
+class RarityButton(Button):
+    def __init__(self, car: "CarFigure"):
+        super().__init__(
+            style=discord.ButtonStyle.secondary,
+            label="Rarity!",
+            emoji=PartialEmoji(name="Chainexport", id=1371774042666831966),
+        )
+        self.car = car
 
+    async def callback(self, interaction: discord.Interaction):
+        try:
+            if not self.car:
+                return
+
+            msg = f"The rarity of this {appearance.collectible_singular} is: {self.car.model.rarity}"
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+
+        except discord.errors.NotFound:
+            # Interaction expired or message deleted
+            log.warning(f"Interaction expired or unknown for {interaction.id} (rarity button).")
+        except Exception:
+            log.exception("Error in RarityButton callback", exc_info=True)
+
+class HelpButton(Button):
+    def __init__(self, car: "CarFigure"):
+        super().__init__(
+            style=discord.ButtonStyle.danger,
+            label="Need help?",
+            emoji=PartialEmoji(name="Ticket", id=1371774043845296202),
+        )
+        self.car = car
+
+    async def callback(self, interaction: discord.Interaction):
+        try:
+            if not self.car:
+                return
+
+            msg = (
+                "*<:ReadingPixel:1370761689632608276> Have no idea what pixelball this is? Get help here:* "
+                "[Help Channel](https://discord.com/channels/1290761180108951614/1294740449717784657)\n\n"
+                "*<:WonderhoyPixel:1368513167457779775> You're still not in the server? Join us here:* "
+                "[Server Link](<https://discord.gg/gMf46veeAH>)\n\n"
+            )
+
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+
+        except discord.errors.NotFound:
+            log.warning(f"Interaction expired or unknown for {interaction.id} (help button).")
+        except Exception:
+            log.exception("Error in HelpButton callback", exc_info=True)
 
 class CatchView(View):
     def __init__(self, car: "CarFigure"):
-        super().__init__()
+        super().__init__(timeout=180.0)
         self.car = car
         self.button = CatchButton(car)
+        self.raritybutton = RarityButton(car)
+        self.helpbutton = HelpButton(car)
         self.add_item(self.button)
+        self.add_item(self.raritybutton)
+        self.add_item(self.helpbutton)
 
     async def interaction_check(
         self, interaction: discord.Interaction["CarFiguresBot"], /
@@ -177,8 +250,35 @@ class CatchView(View):
 
     async def on_timeout(self):
         self.button.disabled = True
+        self.raritybutton.disabled = True
+        self.helpbutton.disabled = True
         if self.car.message:
             try:
                 await self.car.message.edit(view=self)
             except discord.HTTPException:
                 pass
+
+    async def on_error(
+        self,
+        error: Exception,
+        item: discord.ui.Item,
+        interaction: discord.Interaction,
+    ) -> None:
+        # Log full traceback
+        log.exception("Error in CatchView for car %s", getattr(self.car, "name", "unknown"), exc_info=error)
+
+        # Try to tell the user something went wrong instead of letting it be "Interaction Failed"
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(
+                    f"Something went wrong while handling this {appearance.collectible_singular}.",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.response.send_message(
+                    f"Something went wrong while handling this {appearance.collectible_singular}.",
+                    ephemeral=True,
+                )
+        except discord.HTTPException:
+            # If even the error message fails (e.g. unknown interaction), just swallow it
+            pass

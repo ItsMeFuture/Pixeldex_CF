@@ -12,6 +12,8 @@ from discord.ui import Button, View, button
 from carfigures.core.models import CarInstance, Trade, TradeObject
 from carfigures.packages.trade.display import fill_trade_embed_fields
 from carfigures.packages.trade.trade_user import TradingUser
+from carfigures.core.utils.paginators import Pages
+from carfigures.core.utils import menus
 from carfigures.settings import settings, appearance
 
 if TYPE_CHECKING:
@@ -339,3 +341,159 @@ class TradeMenu:
 
         await self.message.edit(content=None, embed=self.embed, view=self.current_view)
         return result
+
+class CarfiguresSource(menus.ListPageSource):
+    def __init__(self, entries: list[CarInstance]):
+        super().__init__(entries, per_page=25)
+
+    async def format_page(self, menu: CarfiguresSelector, cars: list[CarInstance]):
+        menu.set_options(cars)
+        return True  # signal to edit the page
+
+
+class CarfiguresSelector(Pages):
+    def __init__(
+        self,
+        interaction: discord.Interaction["CarFiguresBot"],
+        cars: list[CarFiguresBot],
+        cog: TradeCog,
+    ):
+        self.bot = interaction.client
+        self.interaction = interaction
+        source = CarfiguresSource(cars)
+        super().__init__(source, interaction=interaction)
+        self.add_item(self.select_car_menu)
+        self.add_item(self.confirm_button)
+        self.add_item(self.select_all_button)
+        self.add_item(self.clear_button)
+        self.car_selected: set[CarInstance] = set()
+        self.cog = cog
+
+    def set_options(self, cars: list[CarInstance]):
+        options: list[discord.SelectOption] = []
+        for car in cars:
+            if car.is_tradeable is False:
+                continue
+            emoji = self.bot.get_emoji(int(car.carfigure.emoji))
+            favorite = "❤️ " if car.favorite else ""
+            exclusive = car.exclusive_emoji(self.bot, True)
+            event = car.event_emoji(self.bot, True)
+            options.append(
+                discord.SelectOption(
+                    label=f"{favorite}{exclusive}{event}#{car.pk:0X} {car.carfigure.fullName}",
+                    description=f"ATK: {car.weightBonus:+d}% • HP: {car.horsepowerBonus:+d}% • "
+                    f"Caught on {car.catchDate.strftime('%d/%m/%y %H:%M')}",
+                    emoji=emoji,
+                    value=f"{car.pk}",
+                    default=car in self.car_selected,
+                )
+            )
+        self.select_car_menu.options = options
+        self.select_car_menu.max_values = len(options)
+
+    @discord.ui.select(min_values=1, max_values=25)
+    async def select_car_menu(self, interaction: discord.Interaction, item: discord.ui.Select):
+        for value in item.values:
+            car_instance = await CarInstance.get(id=int(value)).prefetch_related(
+                "car", "player"
+            )
+            self.car_selected.add(car_instance)
+        await interaction.response.defer()
+
+    @discord.ui.button(label="Select Page", style=discord.ButtonStyle.secondary)
+    async def select_all_button(self, interaction: discord.Interaction, button: Button):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        for car in self.select_car_menu.options:
+            car_instance = await CarInstance.get(id=int(car.value)).prefetch_related(
+                "car", "player"
+            )
+            if car_instance not in self.car_selected:
+                self.car_selected.add(car_instance)
+        await interaction.followup.send(
+            (
+                f"All {appearance.collectible_plural} on this page have been selected.\n"
+                "Note that the menu may not reflect this change until you change page."
+            ),
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.primary)
+    async def confirm_button(self, interaction: discord.Interaction, button: Button):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        trade, trader = self.cog.get_trade(interaction)
+        if trade is None or trader is None:
+            return await interaction.followup.send(
+                "The trade has been cancelled or the user is not part of the trade.",
+                ephemeral=True,
+            )
+        if trader.locked:
+            return await interaction.followup.send(
+                "You have locked your proposal, it cannot be edited! "
+                "You can click the cancel button to stop the trade instead.",
+                ephemeral=True,
+            )
+        if any(car in trader.proposal for car in self.car_selected):
+            return await interaction.followup.send(
+                "You have already added some of the "
+                f"{appearance.collectible_plural} you selected.",
+                ephemeral=True,
+            )
+
+        if len(self.car_selected) == 0:
+            return await interaction.followup.send(
+                f"You have not selected any {appearance.collectible_plural} "
+                "to add to your proposal.",
+                ephemeral=True,
+            )
+        for car in self.car_selected:
+            if car.is_tradeable is False:
+                return await interaction.followup.send(
+                    f"{appearance.collectible_singular.title()} #{car.pk:0X} is not tradeable.",
+                    ephemeral=True,
+                )
+            if await car.is_locked():
+                return await interaction.followup.send(
+                    f"{appearance.collectible_singular.title()} #{car.pk:0X} is locked "
+                    "for trade and won't be added to the proposal.",
+                    ephemeral=True,
+                )
+            view = ConfirmView(interaction)
+            if car.favorite:
+                await interaction.followup.send(
+                    f"One or more of the {appearance.collectible_plural} is favorited, "
+                    "are you sure you want to add it to the trade?",
+                    view=view,
+                    ephemeral=True,
+                )
+                await view.wait()
+                if not view.value:
+                    return
+            trader.proposal.append(car)
+            await car.lock_for_trade()
+        grammar = (
+            f"{appearance.collectible_plural}"
+            if len(self.car_selected) == 1
+            else f"{appearance.collectible_plural}"
+        )
+        await interaction.followup.send(
+            f"{len(self.car_selected)} {grammar} added to your proposal.", ephemeral=True
+        )
+        self.car_selected.clear()
+
+    @discord.ui.button(label="Clear", style=discord.ButtonStyle.danger)
+    async def clear_button(self, interaction: discord.Interaction, button: Button):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        self.car_selected.clear()
+        await interaction.followup.send(
+            f"You have cleared all currently selected {appearance.collectible_plural}."
+            f"This does not affect {appearance.collectible_plural} within your trade.\n"
+            f"There may be an instance where it shows {appearance.collectible_plural} on the"
+            " current page as selected, this is not the case - "
+            "changing page will show the correct state.",
+            ephemeral=True,
+        )
+
+
+class BulkAddView(CarfiguresSelector):
+    async def on_timeout(self) -> None:
+        return await super().on_timeout()

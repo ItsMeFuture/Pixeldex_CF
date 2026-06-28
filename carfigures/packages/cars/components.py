@@ -64,6 +64,11 @@ class DonationRequest(View):
         self.stop()
         for item in self.children:
             item.disabled = True  # type: ignore
+
+        if self.carfigure.player is None:
+            await self.carfigure.unlock()
+            return
+    
         self.carfigure.favorite = False
         self.carfigure.trade_player = self.carfigure.player
         self.carfigure.player = self.receiver

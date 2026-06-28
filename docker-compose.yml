@@ -22,8 +22,11 @@ services:
       - internal
     volumes:
       - type: bind
-        source: ./
-        target: /code
+        source: ./config.toml
+        target: /code/config.toml
+      - type: bind
+        source: ./static
+        target: /code/static
     tty: true
     command: poetry run python3 -m carfigures --dev
 

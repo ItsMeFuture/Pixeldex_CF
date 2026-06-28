@@ -16,12 +16,13 @@ from carfigures.core.utils.paginators import Pages
 from carfigures.core.utils.transformers import (
     CarEnabledTransform,
     CarInstanceTransform,
+    CarInstance,
     EventEnabledTransform,
     ExclusiveTransform,
     TradeCommandType,
 )
 from carfigures.packages.trade.display import TradeViewFormat
-from carfigures.packages.trade.menu import TradeMenu
+from carfigures.packages.trade.menu import BulkAddView, TradeMenu
 from carfigures.packages.trade.trade_user import TradingUser
 from carfigures.settings import appearance
 
@@ -211,6 +212,63 @@ class Trade(commands.GroupCog):
         await carfigure.lock_for_trade()
         trader.proposal.append(carfigure)
         await interaction.followup.send(f"{carfigure.carfigure.fullName} added.", ephemeral=True)
+
+    bulk = app_commands.Group(name="bulk", description="Bulk Commands")
+
+    @bulk.command(name="add", extras={"trade": TradeCommandType.PICK})
+    async def bulk_add(
+        self,
+        interaction: discord.Interaction,
+        carfigure: CarEnabledTransform | None = None,
+        event: EventEnabledTransform | None = None,
+        exclusive: ExclusiveTransform | None = None,
+    ):
+        """
+        Bulk add carfigures to the ongoing trade, with paramaters to aid with searching.
+
+        Parameters
+        ----------
+        carfigure: Car
+            The carfigure you would like to filter the results to
+        exclusive: Exclusive
+            Filter the results to a specific exclusive
+        event: Event
+            Filter the results to a specific event
+        """
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        trade, trader = self.get_trade(interaction)
+        if not trade or not trader:
+            await interaction.followup.send("You do not have an ongoing trade.", ephemeral=True)
+            return
+        if trader.locked:
+            await interaction.followup.send(
+                "You have locked your proposal, it cannot be edited! "
+                "You can click the cancel button to stop the trade instead.",
+                ephemeral=True,
+            )
+            return
+        filters = {}
+        if carfigure:
+            filters["car"] = carfigure
+        if exclusive is not None:
+            filters["exclusive"] = exclusive
+        if event:
+            filters["event"] = event
+        filters["player__discord_id"] = interaction.user.id
+        cars = await CarInstance.filter(**filters).prefetch_related("car", "player")
+        if not cars:
+            await interaction.followup.send(
+                f"No {appearance.collectibleSingular} found.", ephemeral=True
+            )
+            return
+        cars = [x for x in cars if x.is_tradeable]
+
+        view = BulkAddView(interaction, cars, self)  # type: ignore
+        await view.start(
+            content=f"Select the {appearance.collectible_plural} you want to add "
+            "to your proposal, note that the display will wipe on pagination however "
+            f"the selected {appearance.collectible_plural} will remain."
+        )
 
     @app_commands.command(extras={"trade": TradeCommandType.REMOVE})
     async def remove(

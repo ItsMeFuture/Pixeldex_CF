@@ -1,6 +1,7 @@
 import logging
+import time
 from collections import defaultdict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import discord
 from discord import app_commands
@@ -53,6 +54,8 @@ class Cars(commands.GroupCog, group_name=appearance.cars):
         reverse: bool = False,
         carfigure: CarEnabledTransform | None = None,
         album: CarTypeTransform | None = None,
+        event: EventEnabledTransform | None = None,
+        exclusive: ExclusiveTransform | None = None,
     ):
         """
         Show your garage!
@@ -67,8 +70,13 @@ class Cars(commands.GroupCog, group_name=appearance.cars):
             Reverse the output of the list.
         carfigure: Car
             Filter the list by a specific carfigure.
+        album: CarType
+            Filter the list by a specific car album.
+        event: Event
+            Filter the list by a specific event.
+        exclusive: Exclusive
+            Filter the list by a specific exclusive.
         """
-        # simple variables
         player_obj = user or interaction.user
         pov = "you don't" if not user else f"{player_obj.name} doesn't"
 
@@ -87,7 +95,11 @@ class Cars(commands.GroupCog, group_name=appearance.cars):
             filters["car__id"] = carfigure.pk
         if album:
             filters["car__cartype"] = album
-        # Having Ifs to filter the garage based on the player selection
+        if exclusive:
+            filters["exclusive"] = exclusive
+        if event:
+            filters["event"] = event
+
         match sort:
             case SortingChoices.duplicates:
                 carfigures = await player.cars.filter(**filters)
@@ -107,16 +119,16 @@ class Cars(commands.GroupCog, group_name=appearance.cars):
                 else:
                     carfigures = await player.cars.filter(**filters).order_by("-favorite")
 
-        # Error Handling where the player chooses a car he doesn't have or has no cars in general
         if len(carfigures) < 1:
             car_txt = carfigure.fullName if carfigure else ""
             await interaction.followup.send(
                 f"{pov} have any {car_txt} {appearance.collectible_plural} yet."
             )
             return
+
         if reverse:
             carfigures.reverse()
-        # Starting the Dropdown menu
+
         paginator = CarFiguresViewer(interaction, carfigures)
         if not user:
             await paginator.start()
@@ -162,7 +174,8 @@ class Cars(commands.GroupCog, group_name=appearance.cars):
 
         # Filter disabled cars, they do not count towards progression
         # Only ID and emoji is interesting for us
-        bot_carfigures = {x: y.emoji for x, y in cars.items() if y.enabled}
+        excluded = [144, 110]
+        bot_carfigures = {x: y.emoji for x, y in cars.items() if y.enabled and x not in excluded}
 
         # Set of car IDs owned by the user
         filters = {"player__discord_id": player_obj.id, "car__enabled": True}
@@ -180,7 +193,7 @@ class Cars(commands.GroupCog, group_name=appearance.cars):
             bot_carfigures = {
                 emoji: carfigure.emoji
                 for emoji, carfigure in cars.items()
-                if carfigure.enabled and carfigure.createdAt < event.endDate
+                if carfigure.enabled and emoji not in excluded and carfigure.createdAt < event.endDate
             }
 
         if not bot_carfigures:
@@ -226,10 +239,11 @@ class Cars(commands.GroupCog, group_name=appearance.cars):
                     entries.append((f"__**{title}**__", buffer))
 
         if owned_instances:
+            filtered_owned_carfigures = [x for x in owned_instances if x not in excluded]
             # Getting the list of emoji IDs from the IDs of the owned carfigures
             fill_fields(
-                f"⋄ Owned {appearance.collectible_plural.title()} | {len(owned_instances)} total",
-                set(bot_carfigures[carfigure] for carfigure in owned_instances),
+                f"⋄ Owned {appearance.collectible_plural.title()} | {len(filtered_owned_carfigures) or '0'} total",
+                set(bot_carfigures[carfigure] for carfigure in filtered_owned_carfigures),
             )
         else:
             entries.append(
@@ -423,6 +437,11 @@ class Cars(commands.GroupCog, group_name=appearance.cars):
         carfigure: CarInstance
             The carfigure you're giving away
         """
+        if carfigure is None:
+            await interaction.response.send_message(
+                f"Could not find that {appearance.collectible_singular}.", ephemeral=True
+            )
+            return
         if not carfigure.is_tradeable:
             await interaction.response.send_message(
                 f"You cannot donate this {appearance.collectible_singular}.", ephemeral=True
@@ -536,60 +555,122 @@ class Cars(commands.GroupCog, group_name=appearance.cars):
         )
 
     @app_commands.command()
-    @app_commands.checks.cooldown(1, 60, key=lambda i: i.user.id)
     async def rarity(
         self,
         interaction: discord.Interaction,
+        search: Optional[str] = None,
         reverse: bool = False,
-    ):
+    ):        
         """
-        Show the rarity list of the bot
+        Check the rarity list of the bot
 
         Parameters
         ----------
+        search: Optional[str]
+            Search a specific pixelball's rarity
         reverse: bool
-            Whether to show the rarity list in reverse
+            Reverse the output of the rarity list
         """
-
-        # Filter enabled collectibles
-        enabled_collectibles = [x for x in cars.values() if x.enabled]
-
-        if not enabled_collectibles:
+        # Define enabledCollectibles for all cases
+        enabledCollectibles = [x for x in cars.values() if x.enabled and not x.fullName == "?" and not x.fullName == "!"]
+        
+        if not enabledCollectibles:
             await interaction.response.send_message(
                 f"There are no collectibles registered in {settings.bot_name} yet.",
-                ephemeral=True,
+                ephemeral=True
             )
             return
 
-        # Group collectibles by rarity
-        rarity_to_collectibles = {}
-        for collectible in enabled_collectibles:
-            rarity = collectible.rarity
-            if rarity not in rarity_to_collectibles:
-                rarity_to_collectibles[rarity] = []
-            rarity_to_collectibles[rarity].append(collectible)
+        # Apply cooldown only if search is not used
+        if not search:
+            retry_after = await self.check_cooldown(interaction.user.id)
+            if retry_after > 0:
+                timestamp = int(time.time() + retry_after)
+                await interaction.response.send_message(
+                    f"You're on cooldown. Please try again <t:{timestamp}:R>.",
+                    ephemeral=True
+                )
+                return
+            else:
+                await self.set_cooldown(interaction.user.id)
 
-        # Sort the rarity_to_collectibles dictionary by rarity
-        sorted_rarities = sorted(rarity_to_collectibles.keys(), reverse=reverse)
+            rarity_to_collectibles = {}
+            for collectible in enabledCollectibles:
+                rarity_to_collectibles.setdefault(collectible.rarity, []).append(collectible)
+            sorted_rarities = sorted(rarity_to_collectibles.keys(), reverse=reverse)
 
-        # Display collectibles grouped by rarity
-        entries = []
-        for rarity in sorted_rarities:
-            collectible_names = "\n".join(
-                [
-                    f"\u200b ⋄ {self.bot.get_emoji(c.emoji) or 'N/A'} {c.fullName}"
-                    for c in rarity_to_collectibles[rarity]
-                ]
+            entries = [
+                (
+                    f"∥ Rarity: {rarity}",
+                    "\n".join(
+                        [
+                            f"\u200b ⋄ {(self.bot.get_emoji(c.emoji) if isinstance(c.emoji, int) else c.emoji or 'N/A')} {c.fullName or 'Unnamed Collectible'}"
+                            for c in rarity_to_collectibles[rarity]
+                        ]
+                    )
+                )
+                for rarity in sorted_rarities
+            ]
+
+            per_page = 7
+            source = FieldPageSource(
+                entries, per_page=per_page, inline=False, clear_description=False
             )
-            entry = (f"∥ Rarity: {rarity}", f"{collectible_names}")
-            entries.append(entry)
+            source.embed.title = f"{settings.bot_name} {'Rarity'} List"
+            source.embed.colour = settings.default_embed_color
 
-        # Starting the Pager
-        source = FieldPageSource(entries, per_page=2, inline=False, clear_description=False)
-        source.embed.title = f"{settings.bot_name} Rarity List"
-        source.embed.colour = settings.default_embed_color
-        pages = Pages(source=source, interaction=interaction, compact=False)
-        await pages.start()
+            pages = Pages(source=source, interaction=interaction, compact=False)
+            await pages.start()
+            return
+
+        # Handle search functionality
+        if search.isdigit():
+            rarity_level = int(search)
+            collectibles = [
+                collectible.fullName
+                for collectible in enabledCollectibles
+                if collectible.rarity == rarity_level
+            ]
+            if collectibles:
+                await interaction.response.send_message(
+                    f"Collectibles with rarity `{rarity_level}`:\n" + "\n".join(collectibles),
+                    ephemeral=True,
+                )
+            else:
+                await interaction.response.send_message(
+                    f"No collectibles found with rarity `{rarity_level}`.",
+                    ephemeral=True,
+                )
+        else:
+            collectible = next(
+                (c for c in enabledCollectibles if c.fullName.lower() == search.lower()), None
+            )
+            if collectible:
+                emoji = self.bot.get_emoji(collectible.emoji) if isinstance(collectible.emoji, int) else collectible.emoji or "N/A"
+                await interaction.response.send_message(
+                    f"{emoji} {collectible.fullName} ∥ Rarity: `{collectible.rarity}`.",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.response.send_message(
+                    f"No collectible found with the name '{search}'.",
+                    ephemeral=True,
+                )
+
+    async def check_cooldown(self, user_id):
+        cooldowns = getattr(self, "_cooldowns", {})
+        cooldown_period = 60
+        if user_id in cooldowns:
+            last_used = cooldowns[user_id]
+            elapsed = time.time() - last_used
+            if elapsed < cooldown_period:
+                return cooldown_period - elapsed
+        return 0
+
+    async def set_cooldown(self, user_id):
+        if not hasattr(self, "_cooldowns"):
+            self._cooldowns = {}
+        self._cooldowns[user_id] = time.time()
 
     @app_commands.command()
     @app_commands.checks.cooldown(1, 60, key=lambda i: i.user.id)

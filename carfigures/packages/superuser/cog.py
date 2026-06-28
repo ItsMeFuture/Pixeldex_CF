@@ -4,10 +4,10 @@ import random
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, Optional
 
 import discord
-from discord import app_commands
+from discord import app_commands, Message
 from discord.ext import commands
 from discord.utils import format_dt
 from tortoise.exceptions import BaseORMException, DoesNotExist
@@ -19,6 +19,11 @@ from carfigures.core.utils import buttons, paginators, transformers
 from carfigures.packages.trade.display import TradeViewFormat, fill_trade_embed_fields
 from carfigures.packages.trade.trade_user import TradingUser
 from carfigures.settings import appearance, settings
+
+# Spawn Command & other stuff
+import asyncio
+import io
+from carfigures.packages.carfigures.carfigure import CarFigure
 
 if TYPE_CHECKING:
     from carfigures.core.bot import CarFiguresBot
@@ -52,6 +57,30 @@ async def save_file(attachment: discord.Attachment) -> Path:
     await attachment.save(path)
     return path
 
+async def get_channel_from_link(bot: commands.Bot, channel_reference: str) -> Optional[discord.TextChannel]:
+    if not channel_reference:
+        return None  # If channel_reference is None or empty, return None immediately
+
+    # Try to parse the channel link with format `https://discord.com/channels/<guild_id>/<channel_id>`
+    match = re.search(r"https://discord\.com/channels/\d+/(\d+)", channel_reference)
+    if match:
+        channel_id = int(match.group(1))
+        for guild in bot.guilds:
+            channel = guild.get_channel(channel_id)
+            if isinstance(channel, discord.TextChannel):
+                return channel
+
+    # If it's not a link, try to treat it as a channel ID (assuming it's just the numeric ID)
+    try:
+        channel_id = int(channel_reference)  # Try parsing as a channel ID
+        for guild in bot.guilds:
+            channel = guild.get_channel(channel_id)
+            if isinstance(channel, discord.TextChannel):
+                return channel
+    except ValueError:
+        pass  # If it's not a valid integer, skip this check
+    
+    return None  # Return None if no valid channel was found
 
 @app_commands.guilds(*settings.superguilds)
 @app_commands.checks.has_any_role(*settings.superusers)
@@ -67,6 +96,124 @@ class SuperUser(commands.GroupCog, group_name=appearance.sudo):
 
     cars = app_commands.Group(name=appearance.cars, description="s management")
     player = app_commands.Group(name="player", description="Player commands")
+
+
+    @app_commands.command()
+    async def leave_server(self, interaction: discord.Interaction, guild_id: str):
+        """
+        Make the bot leave a server if it is part of it.
+
+        Parameters
+        ----------
+        guild_id: str
+            The ID of the server you want the bot to leave.
+        """
+        try:
+            # Check if the guild ID is valid
+            guild = self.bot.get_guild(int(guild_id))
+            if guild:
+                await guild.leave()
+                await interaction.response.send_message(f"Left the server: {guild.name} ({guild_id})", ephemeral=True)
+            else:
+                await interaction.response.send_message(f"The bot is not in the server with ID {guild_id}.", ephemeral=True)
+        except ValueError:
+            await interaction.response.send_message("Invalid guild ID. Please ensure it's a number.", ephemeral=True)
+        await log_action(f"{interaction.user} made the bot leave {guild.name} ({guild_id}).", self.bot)
+
+    @app_commands.command()
+    async def echo(
+        self,
+        interaction: discord.Interaction,
+        message: Optional[str] = None,
+        image: Optional[discord.Attachment] = None,
+        embed: Optional[bool] = False,
+        channel: Optional[str] = None,  # Accept channel link or ID as a string
+        edit_message: Optional[str] = None  # Message link or ID to edit
+    ):
+        """
+        Send or edit a message with optional image/embed in a specified channel.
+
+        Parameters
+        ----------
+        message: The message to send.
+        image: Image to attach.
+        embed: Whether to embed the message.
+        channel: Channel link or ID to send message to.
+        edit_message: Link or ID of a message to edit.
+        """
+
+        # Get the target channel
+        target_channel = await get_channel_from_link(self.bot, channel) if channel else interaction.channel
+
+        if not target_channel:
+            await interaction.response.send_message("Invalid channel link or ID.", ephemeral=True)
+            return
+
+        if not target_channel.permissions_for(target_channel.guild.me).send_messages:
+            await interaction.response.send_message("Bot lacks permission to send messages in that channel.", ephemeral=True)
+            return
+
+        if edit_message:
+            # Extract channel_id and message_id from a link or just get message ID
+            match = re.match(r"https?://(?:canary\.)?discord(?:app)?\.com/channels/\d+/(\d+)/(\d+)", edit_message)
+            if match:
+                channel_id = int(match.group(1))
+                message_id = int(match.group(2))
+            else:
+                # Assume it's just the message ID in the target channel
+                try:
+                    message_id = int(edit_message)
+                    channel_id = target_channel.id
+                except ValueError:
+                    await interaction.response.send_message("Invalid message link or ID.", ephemeral=True)
+                    return
+
+            try:
+                msg_channel = self.bot.get_channel(channel_id) or await self.bot.fetch_channel(channel_id)
+                message_to_edit: Message = await msg_channel.fetch_message(message_id)
+            except Exception:
+                await interaction.response.send_message("Failed to fetch the message to edit.", ephemeral=True)
+                return
+
+            if embed:
+                embed_obj = discord.Embed(description=message or "", color=discord.Color.blue())
+                if image:
+                    image_data = await image.read()
+                    file = discord.File(io.BytesIO(image_data), filename=image.filename)
+                    embed_obj.set_image(url=f"attachment://{image.filename}")
+                    await message_to_edit.edit(embed=embed_obj, attachments=[file])
+                else:
+                    await message_to_edit.edit(embed=embed_obj)
+            elif image:
+                image_data = await image.read()
+                file = discord.File(io.BytesIO(image_data), filename=image.filename)
+                await message_to_edit.edit(content=message or "", attachments=[file])
+            else:
+                await message_to_edit.edit(content=message or "Default message: No input provided.")
+
+            await log_action(f"{interaction.user} edited a message in {target_channel}.", self.bot)
+            await interaction.response.send_message("Message edited!", ephemeral=True)
+            return
+
+        # Normal send mode
+        if embed:
+            embed_obj = discord.Embed(description=message or "", color=discord.Color.blue())
+            if image:
+                image_data = await image.read()
+                file = discord.File(io.BytesIO(image_data), filename=image.filename)
+                embed_obj.set_image(url=f"attachment://{image.filename}")
+                await target_channel.send(embed=embed_obj, file=file)
+            else:
+                await target_channel.send(embed=embed_obj)
+        elif image:
+            image_data = await image.read()
+            file = discord.File(io.BytesIO(image_data), filename=image.filename)
+            await target_channel.send(content=message or "", file=file)
+        else:
+            await target_channel.send(message or "Default message: No input provided.")
+
+        await log_action(f"{interaction.user} used the echo command in {target_channel}.", self.bot)
+        await interaction.response.send_message("Sent!", ephemeral=True)
 
     @app_commands.command()
     async def status(
@@ -868,6 +1015,153 @@ class SuperUser(commands.GroupCog, group_name=appearance.sudo):
                 await interaction.followup.send(embed=embed, ephemeral=True)
                 await log_action(f"{interaction.user} got info for {car} ({car.pk})", self.bot)
 
+    async def _spawn_bomb(
+        self,
+        interaction: discord.Interaction,
+        carfigure: Optional[transformers.CarTransform],
+        channel_id: Optional[str] = None,
+        amount: int = 1,
+        message: Optional[str] = None,
+    ):
+        # Resolve the channel
+        if not channel_id:
+            channel = interaction.channel
+        else:
+            channel = await get_channel_from_link(self.bot, channel_id)
+
+        if not isinstance(channel, discord.TextChannel):
+            await interaction.followup.send("Invalid channel ID or link.", ephemeral=True)
+            return
+
+        spawned = 0
+
+        async def update_message_loop():
+            nonlocal spawned
+
+            last_reported = -1  # track last progress shown
+
+            for _ in range(5 * 12 * 10):  # 10 minutes total timeout
+                # Only update if progress changed
+                if spawned != last_reported:
+                    last_reported = spawned
+
+                    progress = round((spawned / amount) * 100) if amount > 0 else 0
+
+                    await interaction.followup.edit_message(
+                        "@original",
+                        content=(
+                            f"Spawn bomb in progress in {channel.mention}, "
+                            f"{appearance.collectible_singular.title()}: {carfigure or 'Random'}\n"
+                            f"{spawned}/{amount} spawned ({progress}%)"
+                        ),
+                    )
+
+                await asyncio.sleep(2)
+
+            # Timeout message ONLY if the task was not cancelled
+            if not task.cancelled():
+                await interaction.followup.edit_message(
+                    "@original",
+                    content="Spawn bomb seems to have timed out.",
+                )
+
+        await interaction.response.send_message(
+            f"Starting spawn bomb in {channel.mention}...", ephemeral=True
+        )
+        task = self.bot.loop.create_task(update_message_loop())
+        try:
+            for _ in range(amount):
+                if not carfigure:
+                    car = await CarFigure.get_random()
+                else:
+                    car = CarFigure(carfigure)
+
+                result = await car.spawn(channel, message)
+                if not result:
+                    task.cancel()
+                    await interaction.followup.edit_message(
+                        "@original",
+                        content=(
+                            f"A {appearance.collectible_singular} failed to spawn, "
+                            f"probably due to missing permissions in {channel.mention}."
+                        ),
+                    )
+                    return
+
+                spawned += 1
+
+            task.cancel()
+            await interaction.followup.edit_message(
+                "@original",
+                content=(
+                    f"Successfully spawned {spawned} {appearance.collectible_plural} in {channel.mention}!"
+                ),
+            )
+        finally:
+            task.cancel()
+
+    @cars.command()
+    async def spawn(
+        self,
+        interaction: discord.Interaction,
+        carfigure: Optional[transformers.CarTransform],
+        channel: Optional[str] = None,
+        amount: int = 1,
+        message: Optional[str] = None,
+    ):
+        # Validate channel
+        target_channel = await get_channel_from_link(self.bot, channel) if channel else interaction.channel
+        if not isinstance(target_channel, discord.TextChannel):
+            await interaction.response.send_message("Invalid channel link or ID.", ephemeral=True)
+            return
+
+        # Validate amount
+        if amount < 1:
+            await interaction.response.send_message(
+                "The `amount` must be at least 1.", ephemeral=True
+            )
+            return
+        if amount > 100:
+            await interaction.response.send_message(
+                f"Spawning {amount} items might cause rate limits. Please try a smaller number.",
+                ephemeral=True,
+            )
+            return
+
+        # Handle spawn bomb
+        if amount > 1:
+            await self._spawn_bomb(
+                interaction,
+                carfigure,
+                channel,
+                amount,
+                message,
+            )
+            await log_action(
+                f"{interaction.user} spawned {carfigure or 'random'} {amount} times in {target_channel} "
+                f"(Guild: {target_channel.guild.name}).",
+                self.bot,
+            )
+            return
+
+        # Single spawn
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not carfigure:
+            car = await CarFigure.get_random()
+        else:
+            car = CarFigure(carfigure)  # Pass the carfigure directly
+        result = await car.spawn(target_channel, message)
+
+        if result:
+            await interaction.followup.send(
+                f"{appearance.collectible_singular.title()} spawned.", ephemeral=True
+            )
+            await log_action(
+                f"{interaction.user} spawned {appearance.collectible_singular} {car.name} "
+                f"in {target_channel}.",
+                self.bot,
+            )
+
     @cars.command()
     async def give(
         self,
@@ -963,46 +1257,101 @@ class SuperUser(commands.GroupCog, group_name=appearance.sudo):
         await log_action(f"{interaction.user} deleted {car} ({car.pk})", self.bot)
 
     @cars.command()
-    async def transfer(self, interaction: discord.Interaction, car_id: str, user: discord.User):
+    async def transfer(
+        self,
+        interaction: discord.Interaction,
+        car_id: Optional[str] = None,
+        user: discord.User = None,
+        from_user: Optional[discord.User] = None
+    ):
         """
-        Transfer a car to another user.
+        Transfer a car or all cars to another user.
 
         Parameters
         ----------
-        car_id: str
-            The ID of the car you want to get information about.
+        car_id: Optional[str]
+            The ID of the car to transfer. If not provided, all cars are transferred.
         user: discord.User
-            The user you want to transfer the car to.
+            The user to transfer the car(s) to.
+        from_user: Optional[discord.User]
+            The original user from whom to transfer the car(s). If not provided, defaults to the command user.
         """
-        try:
-            carIdConverted = int(car_id, 16)
-        except ValueError:
+        if not user:
             await interaction.response.send_message(
-                f"The {appearance.collectible_singular} ID you gave is not valid.",
-                ephemeral=True,
+                "You must specify the user to transfer the car(s) to.", ephemeral=True
             )
             return
+
         try:
-            car = await models.CarInstance.get(id=carIdConverted).prefetch_related("player")
-            original_player = car.player
+            original_player = await models.Player.get(discord_id=(from_user.id if from_user else interaction.user.id))
+
+            receiving_player, _ = await models.Player.get_or_create(discord_id=user.id)
+
+            if car_id:
+                try:
+                    carIdConverted = int(car_id, 16)
+                except ValueError:
+                    await interaction.response.send_message(
+                        f"The {appearance.collectible_singular} ID you gave is not valid.",
+                        ephemeral=True,
+                    )
+                    return
+                try:
+                    car = await models.CarInstance.get(id=carIdConverted).prefetch_related("player")
+                except DoesNotExist:
+                    await interaction.response.send_message(
+                        f"The {appearance.collectible_singular} ID you gave does not exist.",
+                        ephemeral=True,
+                    )
+                    return
+
+                # Transfer the car
+                car.player = receiving_player
+                await car.save()
+
+                # Log trade details
+                trade = await models.Trade.create(player1=original_player, player2=receiving_player)
+                await models.TradeObject.create(trade=trade, carinstance=car, player=original_player)
+
+                await interaction.response.send_message(
+                    f"Transferred {car} ({car.pk}) from {original_player} to {user}.",
+                    ephemeral=True,
+                )
+                await log_action(
+                    f"{interaction.user} transferred {car} ({car.pk}) from {original_player} to {user}",
+                    self.bot,
+                )
+            else:
+                # Transfer all cars
+                cars = await models.CarInstance.filter(player=original_player)
+
+                if not cars:
+                    await interaction.response.send_message(
+                        "The specified user has no cars to transfer.", ephemeral=True
+                    )
+                    return
+
+                # Transfer each car
+                trade = await models.Trade.create(player1=original_player, player2=receiving_player)
+                for car in cars:
+                    car.player = receiving_player
+                    await car.save()
+                    await models.TradeObject.create(trade=trade, carinstance=car, player=original_player)
+
+                await interaction.response.send_message(
+                    f"Transferred all cars from {original_player} to {user}.",
+                    ephemeral=True,
+                )
+                await log_action(
+                    f"{interaction.user} transferred all cars from {original_player} to {user}",
+                    self.bot,
+                )
         except DoesNotExist:
             await interaction.response.send_message(
-                f"The {appearance.collectible_singular} ID you gave does not exist.",
+                "The specified user does not exist or has no cars to transfer.",
                 ephemeral=True,
             )
-            return
-        player, _ = await models.Player.get_or_create(discord_id=user.id)
-        car.player = player
-        await car.save()
 
-        await interaction.response.send_message(
-            f"Transfered {car} ({car.pk}) from {original_player} to {user}.",
-            ephemeral=True,
-        )
-        await log_action(
-            f"{interaction.user} transferred {car} ({car.pk}) from {original_player} to {user}",
-            self.bot,
-        )
 
     @cars.command()
     async def reset(

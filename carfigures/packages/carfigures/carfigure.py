@@ -34,7 +34,7 @@ class CarFigure:
         cf = random.choices(population=carfigures, weights=[carfigure.rarity for carfigure in carfigures], k=1)[0]
         return cls(cf)
 
-    async def spawn(self, channel: discord.TextChannel) -> bool:
+    async def spawn(self, channel: discord.TextChannel, custom_message: str | None = None) -> bool:
         """
         Spawn a carfigure in a channel.
         Parameters
@@ -42,6 +42,8 @@ class CarFigure:
         channel: discord.TextChannel
             The channel where to spawn the carfigure. Must have permission to send messages
             and upload files as a bot (not through interactions).
+        custom_message: str | None
+            An optional custom message.
         Returns
         -------
         bool
@@ -63,11 +65,16 @@ class CarFigure:
         guild = await GuildConfig.get(guild_id=channel.guild.id)
         role = channel.guild.get_role(guild.spawnRole) if guild.spawnRole else None
 
-        message = random.choices(
-            population=[mmessage["message"] for mmessage in settings.spawn_messages],
-            weights=[int(mmessage["rarity"]) for mmessage in settings.spawn_messages],
-            k=1,
-        )[0]
+        message = (
+            custom_message
+            if custom_message
+            else random.choices(
+                population=[mmessage["message"] for mmessage in settings.spawn_messages],
+                weights=[int(mmessage["rarity"]) for mmessage in settings.spawn_messages],
+                k=1,
+            )[0]
+        )
+
         if role:
             message += f" {role.mention}"
         try:

@@ -435,11 +435,7 @@ class CarInstance(models.Model):
         return text
 
     def draw_card(self) -> BytesIO:
-        image = imagers.draw_card(self)
-        buffer = BytesIO()
-        image.save(buffer, format="png")
-        buffer.seek(0)
-        image.close()
+        buffer, _ = imagers.draw_card(self)  # Returns buffer and filename
         return buffer
 
     async def prepare_for_message(
@@ -459,7 +455,7 @@ class CarInstance(models.Model):
                     )
                 except discord.NotFound:
                     pass
-            elif original_player is None:  # try again if not found in guild
+            if original_player is None:  # try again if not found in guild
                 try:
                     original_player = await interaction.client.fetch_user(
                         int(self.trade_player.discord_id)
@@ -483,9 +479,9 @@ class CarInstance(models.Model):
 
         # draw image
         with ThreadPoolExecutor() as pool:
-            buffer = await interaction.client.loop.run_in_executor(pool, self.draw_card)
+            buffer, filename = await interaction.client.loop.run_in_executor(pool, imagers.draw_card, self)
 
-        return content, discord.File(buffer, "card.png")
+        return content, discord.File(buffer, filename)
 
     async def lock_for_trade(self):
         self.locked = timezone.now()
